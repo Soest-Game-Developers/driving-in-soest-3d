@@ -14,7 +14,11 @@ export class Vehicle {
     const model = makeCarModel(this.typeId, this.spec, opts.color || this.spec.color, {
       liveWheels: opts.liveWheels !== false,
       noShadow: !!opts.noShadow,
-      lights: opts.lights !== false
+      lights: opts.lights !== false,
+      // real glass is worth a second draw call on the car you drive and on the
+      // emergency vehicles; the rest of the street keeps baked-in glazing
+      isPlayer: !!opts.isPlayer,
+      glass: opts.glass !== undefined ? opts.glass : !!opts.isPlayer
     });
     this.model = model;
     this.group = model.group;

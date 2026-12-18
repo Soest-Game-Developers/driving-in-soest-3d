@@ -1,12 +1,15 @@
 // Procedural car models.
 //
-// The hull is a smooth loft through Catmull-Rom cross sections. The cabin is a
-// second loft whose sides are glass and whose top is body colour, with A/B/C
-// pillars laid over the top, wheel arches cut into the sides, and separate
-// emissive lights, chrome, plates and wheels. Forward is +Z.
+// The shell is a loft through Catmull-Rom cross sections: a lower body with a
+// rounded shoulder, and a cabin whose sides tumble home towards the roof. The
+// greenhouse is made of separate panes — side windows, a raked windscreen and a
+// raked rear window — with the pillars modelled as strips between them, and a
+// dark interior behind the glass so it reads as a car you could sit in.
 //
-// Geometries are cached per (body, colour, variant) so 170 cars in the street
-// share a handful of buffers.
+// On top of that: wheel-arch lips, sills, chrome belt trim, mirrors, door seams
+// and handles, wipers, side repeaters, a shark-fin aerial, an exhaust, number
+// plates, and lamp clusters with a bezel, two lenses and a glow layer.
+// Forward is +Z, so the highest z in a profile is the nose.
 
 import * as THREE from 'three';
 import { GeomBuilder } from '../core/geom.js';
@@ -18,6 +21,10 @@ const DARKTRIM = lin('#171b20');
 const CHROME = lin('#b8bec6');
 const TYRE = lin('#101216');
 const RIM = lin('#9aa1a9');
+const RIM_DARK = lin('#3b4149');
+const DISC = lin('#6d7379');
+const CALIPER = lin('#a8392f');
+const SEAT = lin('#24282e');
 
 // Lamp glass, seen unlit: dark red at the back, pale grey-white in front.
 const LENS_TAIL = lin('#5e1712');
@@ -173,35 +180,33 @@ function bodyRing(hw, yb, yt) {
   ];
 }
 
-/** Ring of a cabin cross-section. */
-function cabinRing(hw, yb, yt) {
-  const r = Math.min(hw * 0.3, (yt - yb) * 0.26, 0.2);
-  return {
-    sides: [
-      [hw, yb],
-      [hw, (yb + yt) * 0.5],
-      [hw, yt - r]
-    ],
-    top: [
-      [hw, yt - r],
-      [hw - r, yt],
-      [-(hw - r), yt],
-      [-hw, yt - r]
-    ],
-    left: [
-      [-hw, yt - r],
-      [-hw, (yb + yt) * 0.5],
-      [-hw, yb]
-    ]
-  };
+/**
+ * How far the underside of the shell has to rise to clear a wheel. Without
+ * this the body is a closed loft whose floor runs below the tyre tops, so the
+ * wheels are inside the bodywork and the car looks like it has none.
+ */
+function archLift(z, profile) {
+  const r = profile.wheelR;
+  const span = r * 1.45;
+  let lift = 0;
+  for (const axle of [profile.wb * 0.5, -profile.wb * 0.5]) {
+    const d = Math.abs(z - axle);
+    if (d > span) continue;
+    // smooth bulge, highest over the axle
+    const t = 0.5 + 0.5 * Math.cos((d / span) * Math.PI);
+    lift = Math.max(lift, r * 1.55 * t);
+  }
+  return lift;
 }
 
-function pushBodyHull(pos, col, idx, sections, paint, smooth = 20) {
+function pushBodyHull(pos, col, idx, sections, paint, profile, smooth = 20) {
   const rings = resample(sections, smooth);
   const base = pos.length / 3;
   const R = 8;
   for (const s of rings) {
-    const pts = bodyRing(s[1], s[2], s[3]);
+    // the floor rises over the wheels, which is what makes a wheel arch
+    const yb = Math.max(s[2], archLift(s[0], profile));
+    const pts = bodyRing(s[1], yb, s[3]);
     for (const p of pts) {
       pos.push(p[0], p[1], s[0]);
       col.push(paint[0], paint[1], paint[2]);
@@ -214,12 +219,6 @@ function pushBodyHull(pos, col, idx, sections, paint, smooth = 20) {
       const b = base + i * R + kn;
       const c = base + (i + 1) * R + kn;
       const d = base + (i + 1) * R + k;
-      // bottom faces get the dark trim colour
-      const isBottom = k === 7;
-      if (isBottom) {
-        const t = base + 0;
-        void t;
-      }
       idx.push(a, b, c, a, c, d);
     }
   }
@@ -232,79 +231,183 @@ function pushBodyHull(pos, col, idx, sections, paint, smooth = 20) {
   return { rings, R, base };
 }
 
-function pushCabinHull(pos, col, idx, sections, paint, glass, smooth = 18) {
-  // Two ribbons: side glass (both sides) and the body-coloured roof.
-  const rings = resample(sections, smooth);
-  const start = pos.length / 3;
+/**
+ * Add a quad with its normal forced to face `want`. Building the panes by hand
+ * is easy to get inside out, and a flipped pane of glass looks like a hole in
+ * the car, so the orientation is checked rather than trusted.
+ */
+function addQuad(b, p0, p1, p2, p3, col, want) {
+  const ux = p1[0] - p0[0];
+  const uy = p1[1] - p0[1];
+  const uz = p1[2] - p0[2];
+  const vx = p3[0] - p0[0];
+  const vy = p3[1] - p0[1];
+  const vz = p3[2] - p0[2];
+  const nx = uy * vz - uz * vy;
+  const ny = uz * vx - ux * vz;
+  const nz = ux * vy - uy * vx;
+  const dot = nx * want[0] + ny * want[1] + nz * want[2];
+  if (dot >= 0) b.quad(p0, p1, p2, p3, col);
+  else b.quad(p3, p2, p1, p0, col);
+}
 
-  // side walls, glass
-  for (let i = 0; i < rings.length; i++) {
-    const s = rings[i];
-    const r = cabinRing(s[1], s[2], s[3]);
-    // right side (3 points bottom→top), then left side
-    pos.push(s[1], r.sides[0][1], s[0], s[1], r.sides[1][1], s[0], s[1], r.sides[2][1], s[0]);
-    pos.push(-s[1], r.left[0][1], s[0], -s[1], r.left[1][1], s[0], -s[1], r.left[2][1], s[0]);
-    for (let k = 0; k < 6; k++) col.push(glass[0], glass[1], glass[2]);
-  }
-  const S = 6;
-  for (let i = 0; i < rings.length - 1; i++) {
-    const a = start + i * S;
-    const b = start + (i + 1) * S;
-    // right: points 0,1,2 (bottom,mid,top)
-    idx.push(a + 0, a + 1, b + 1, a + 0, b + 1, b + 0);
-    idx.push(a + 1, a + 2, b + 2, a + 1, b + 2, b + 1);
-    // left: points 3,4,5 (top,mid,bottom)
-    idx.push(a + 4, a + 3, b + 3, a + 4, b + 3, b + 4);
-    idx.push(a + 5, a + 4, b + 4, a + 5, b + 4, b + 5);
-  }
+// --- cabin ---------------------------------------------------------------
 
-  // roof, body colour
-  const roofStart = pos.length / 3;
-  for (let i = 0; i < rings.length; i++) {
-    const s = rings[i];
-    const r = cabinRing(s[1], s[2], s[3]);
-    for (const p of r.top) {
-      pos.push(p[0], p[1], s[0]);
-      col.push(paint[0], paint[1], paint[2]);
+const TUMBLEHOME = 0.93; // roof half-width as a fraction of the belt line
+
+function cabinRadius(s) {
+  return Math.min(s[1] * 0.3, (s[3] - s[2]) * 0.26, 0.2);
+}
+
+/**
+ * The greenhouse, as two geometries: painted (roof and pillars) and glazed
+ * (side windows, windscreen, rear window). The panes are raked planes instead
+ * of the old vertical caps, which is what made the previous cars look like
+ * vans from the front.
+ */
+function buildCabin(profile, paint) {
+  const paintB = new GeomBuilder();
+  const glassB = new GeomBuilder();
+  const rings = resample(profile.cabin, 20);
+  const n = rings.length;
+
+  // the profile lists sections from tail to nose, so the last ring is the front
+  const sFront = rings[n - 1];
+  const sRear = rings[0];
+  const zFront = sFront[0];
+  const zRear = sRear[0];
+  const bodyFront = profile.body[profile.body.length - 1][0];
+  const bodyRear = profile.body[0][0];
+
+  // --- side windows, skipping the ends that the screens cover
+  for (let i = 1; i < n - 2; i++) {
+    const a = rings[i];
+    const c = rings[i + 1];
+    const ra = cabinRadius(a);
+    const rc = cabinRadius(c);
+    const twa = a[1] * TUMBLEHOME;
+    const twc = c[1] * TUMBLEHOME;
+    const aMid = (a[2] + a[3]) * 0.5;
+    const cMid = (c[2] + c[3]) * 0.5;
+    for (const sx of [1, -1]) {
+      addQuad(
+        glassB,
+        [sx * a[1], a[2], a[0]],
+        [sx * c[1], c[2], c[0]],
+        [sx * c[1], cMid, c[0]],
+        [sx * a[1], aMid, a[0]],
+        GLASS,
+        [sx, 0, 0]
+      );
+      addQuad(
+        glassB,
+        [sx * a[1], aMid, a[0]],
+        [sx * c[1], cMid, c[0]],
+        [sx * twc, c[3] - rc, c[0]],
+        [sx * twa, a[3] - ra, a[0]],
+        GLASS,
+        [sx, 0.22, 0]
+      );
     }
   }
-  const T = 4;
-  for (let i = 0; i < rings.length - 1; i++) {
-    for (let k = 0; k < T - 1; k++) {
-      const a = roofStart + i * T + k;
-      const b = roofStart + i * T + k + 1;
-      const c = roofStart + (i + 1) * T + k + 1;
-      const d = roofStart + (i + 1) * T + k;
-      idx.push(a, b, c, a, c, d);
-    }
-  }
 
-  // windshield and rear window: fill the caps in glass
-  const capStart = pos.length / 3;
-  const firstRing = rings[0];
-  const lastRing = rings[rings.length - 1];
-  const addCap = (s, flip) => {
-    const r = cabinRing(s[1], s[2], s[3]);
-    const pts = [
-      [s[1], s[2], s[0]],
-      [s[1], s[3] - 0.06, s[0]],
-      [-(s[1]), s[3] - 0.06, s[0]],
-      [-s[1], s[2], s[0]]
+  // --- roof: three strips of paint across the top of each segment
+  for (let i = 0; i < n - 1; i++) {
+    const a = rings[i];
+    const c = rings[i + 1];
+    const ra = cabinRadius(a);
+    const rc = cabinRadius(c);
+    const twa = a[1] * TUMBLEHOME;
+    const twc = c[1] * TUMBLEHOME;
+    const strips = [
+      [[twa, a[3], a[0]], [twc, c[3], c[0]], [twc - rc, c[3], c[0]], [twa - ra, a[3], a[0]]],
+      [[twa - ra, a[3], a[0]], [twc - rc, c[3], c[0]], [-(twc - rc), c[3], c[0]], [-(twa - ra), a[3], a[0]]],
+      [[-(twa - ra), a[3], a[0]], [-(twc - rc), c[3], c[0]], [-twc, c[3], c[0]], [-twa, a[3], a[0]]]
     ];
-    void r;
-    const b0 = pos.length / 3;
-    for (const p of pts) {
-      pos.push(p[0], p[1], p[2]);
-      col.push(glass[0], glass[1], glass[2]);
-    }
-    if (flip) idx.push(b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3);
-    else idx.push(b0, b0 + 2, b0 + 1, b0, b0 + 3, b0 + 2);
-  };
-  addCap(firstRing, true);
-  addCap(lastRing, false);
-  void capStart;
+    for (const q of strips) addQuad(paintB, q[0], q[1], q[2], q[3], paint, [0, 1, 0]);
+  }
 
-  return { rings };
+  // --- windscreen: from the roof's front edge down to the cowl
+  const rF = cabinRadius(sFront);
+  const wsBaseZ = Math.min(bodyFront - 0.06, zFront + 0.66);
+  const wsBody = bodySample(profile, wsBaseZ);
+  const wsTopY = sFront[3] - rF * 0.15;
+  const wsBaseY = Math.min(wsBody.yt - 0.05, sFront[3] - 0.3);
+  const wsTopX = sFront[1] * TUMBLEHOME - rF;
+  const wsBaseX = wsBody.hw * 0.9;
+  addQuad(
+    glassB,
+    [-wsTopX, wsTopY, zFront],
+    [wsTopX, wsTopY, zFront],
+    [wsBaseX, wsBaseY, wsBaseZ],
+    [-wsBaseX, wsBaseY, wsBaseZ],
+    GLASS,
+    [0, 0.45, 1]
+  );
+  // A-pillars, framing that screen
+  for (const sx of [1, -1]) {
+    addQuad(
+      paintB,
+      [sx * (wsTopX + 0.075), wsTopY, zFront],
+      [sx * (wsBaseX + 0.075), wsBaseY, wsBaseZ],
+      [sx * wsBaseX, wsBaseY, wsBaseZ],
+      [sx * wsTopX, wsTopY, zFront],
+      paint,
+      [0, 0.4, 1]
+    );
+  }
+
+  // --- rear window, only where the body stops just behind the cabin. A van or
+  // a truck carries its cargo box back there, so it gets no rear glass.
+  const rearGap = zRear - bodyRear;
+  if (rearGap < 1.0) {
+    const rR = cabinRadius(sRear);
+    const rwBaseZ = Math.max(bodyRear + 0.06, zRear - 0.45);
+    const rwBody = bodySample(profile, rwBaseZ);
+    const rwTopY = sRear[3] - rR * 0.15;
+    // the bottom edge belongs on the boot deck; forcing it up past the deck was
+    // what left the pane lying flat over the boot lid
+    const rwBaseY = Math.min(rwBody.yt - 0.03, sRear[3] - 0.26);
+    const rwTopX = sRear[1] * TUMBLEHOME - rR;
+    const rwBaseX = rwBody.hw * 0.88;
+    addQuad(
+      glassB,
+      [rwTopX, rwTopY, zRear],
+      [-rwTopX, rwTopY, zRear],
+      [-rwBaseX, rwBaseY, rwBaseZ],
+      [rwBaseX, rwBaseY, rwBaseZ],
+      GLASS,
+      [0, 0.45, -1]
+    );
+    for (const sx of [1, -1]) {
+      addQuad(
+        paintB,
+        [sx * (rwTopX + 0.08), rwTopY, zRear],
+        [sx * (rwBaseX + 0.08), rwBaseY, rwBaseZ],
+        [sx * rwBaseX, rwBaseY, rwBaseZ],
+        [sx * rwTopX, rwTopY, zRear],
+        paint,
+        [0, 0.4, -1]
+      );
+    }
+  }
+
+  // --- B-pillar, between the front and rear side windows
+  const bp = rings[Math.max(1, Math.floor(n * 0.52))];
+  const bpR = cabinRadius(bp);
+  for (const sx of [1, -1]) {
+    paintB.box(
+      sx * (bp[1] * 0.99),
+      (bp[2] + bp[3]) * 0.5,
+      bp[0],
+      0.055,
+      bp[3] - bp[2] - bpR * 0.4,
+      0.09,
+      paint
+    );
+  }
+
+  return { paint: paintB, glass: glassB };
 }
 
 // --- lamps ---------------------------------------------------------------
@@ -380,7 +483,7 @@ function addLampClusters(b, profile, front) {
   const innerMid = (L.inner[0] + L.inner[1]) * 0.5;
   const outerMid = (L.outer[0] + L.outer[1]) * 0.5;
   for (const sx of [1, -1]) {
-    b.box(sx * mid, L.y, bezelZ, halfW, L.h * 1.18, 0.055, LAMP_BEZEL);
+    b.box(sx * mid, L.y, bezelZ, halfW * 0.94, L.h * 1.1, 0.055, LAMP_BEZEL);
     b.box(sx * innerMid, L.y, lensZ, L.inner[1] - L.inner[0], L.h * 0.92, 0.03, innerGlass);
     b.box(sx * outerMid, L.y, lensZ, L.outer[1] - L.outer[0], L.h, 0.03, glass);
   }
@@ -390,14 +493,14 @@ function addLampClusters(b, profile, front) {
 function addRearTrim(b, profile) {
   const l = profile.l;
   const L = lampFaceLayout(profile, false);
-  // the clear strip between the bumper lip and the bottom of the lamp band
   const bandBottom = L.y - L.h * 0.5;
   const lipTop = L.yb + 0.05;
   const gap = Math.max(0.09, bandBottom - lipTop);
   const plateH = Math.min(0.12, gap * 0.62);
   const rowY = lipTop + gap * 0.5;
+  // plate recess, then the plate in it
+  b.box(0, rowY, L.z - 0.012, 0.5, plateH * 1.25, 0.02, LAMP_BEZEL);
   b.box(0, rowY, L.z - 0.024, 0.44, plateH, 0.03, lin('#e9e3c2'));
-  // small white reversing lamps flanking the plate
   for (const sx of [1, -1]) {
     b.box(sx * 0.31, rowY, L.z - 0.016, 0.09, plateH * 0.7, 0.03, LENS_HEAD);
   }
@@ -436,32 +539,47 @@ function lampGlowGeometry(profile, front) {
 
 // --- wheels --------------------------------------------------------------
 
+/**
+ * A wheel: tyre with rounded shoulders and tread blocks, a dished rim with ten
+ * spokes, and a brake disc and caliper behind it — what you actually see when
+ * you walk up to a car, rather than a black disc.
+ */
 function wheelGeometry(r, width) {
   const b = new GeomBuilder();
-  const seg = 16;
-  // tyre: two cylinders back to back to give a rounded shoulder
-  b.cylinder(0, 0, 0, r, width * 0.94, seg, TYRE, { cap: false });
-  b.cylinder(0, -width * 0.47, 0, r * 0.94, width * 0.06, seg, TYRE, { cap: false });
-  b.cylinder(0, width * 0.47, 0, r * 0.94, width * 0.06, seg, TYRE, { cap: false });
-  // rim
-  b.cylinder(0, width * 0.42, 0, r * 0.63, width * 0.06, seg, RIM);
-  b.cylinder(0, -width * 0.42, 0, r * 0.63, width * 0.06, seg, RIM);
-  // spokes
+  const seg = 20;
+  b.cylinder(0, 0, 0, r, width * 0.86, seg, TYRE, { cap: false });
+  b.cylinder(0, -width * 0.45, 0, r * 0.93, width * 0.1, seg, TYRE, { cap: false });
+  b.cylinder(0, width * 0.45, 0, r * 0.93, width * 0.1, seg, TYRE, { cap: false });
+  // tread blocks around the circumference
+  const treads = 24;
+  for (let i = 0; i < treads; i++) {
+    const a = (i / treads) * Math.PI * 2;
+    b.box(Math.cos(a) * r * 0.985, 0, Math.sin(a) * r * 0.985, 0.055, width * 0.78, 0.055, TYRE, { ry: -a });
+  }
+  // brake disc and caliper, visible through the spokes
+  b.cylinder(0, 0, 0, r * 0.52, width * 0.34, seg, DISC);
+  b.box(-r * 0.3, 0, r * 0.06, r * 0.16, width * 0.14, r * 0.4, CALIPER);
+  // rim: outer lip, inner barrel, hub
+  b.cylinder(0, width * 0.33, 0, r * 0.63, width * 0.06, seg, RIM, { cap: false });
+  b.cylinder(0, -width * 0.3, 0, r * 0.6, width * 0.06, seg, RIM_DARK, { cap: false });
+  b.cylinder(0, width * 0.2, 0, r * 0.2, width * 0.2, 12, RIM);
+  // ten spokes in five pairs
   for (let i = 0; i < 5; i++) {
     const a = (i / 5) * Math.PI * 2;
-    const cx = Math.cos(a) * r * 0.34;
-    const cz = Math.sin(a) * r * 0.34;
-    b.box(cx, width * 0.45, cz, r * 0.72, 0.035, 0.085, RIM, { ry: -a });
+    for (const o of [-0.16, 0.16]) {
+      const cx = Math.cos(a) * r * 0.4 + Math.sin(a) * o * r * 0.5;
+      const cz = Math.sin(a) * r * 0.4 - Math.cos(a) * o * r * 0.5;
+      b.box(cx, width * 0.3, cz, r * 0.44, 0.045, 0.075, RIM, { ry: -a });
+    }
   }
-  b.cylinder(0, width * 0.46, 0, r * 0.16, 0.04, 8, CHROME);
-  // the geometry is built upright; lay it on its side
+  b.cylinder(0, width * 0.33, 0, r * 0.1, 0.035, 8, CHROME);
   const g = b.build();
   g.rotateZ(Math.PI / 2);
   return g;
 }
 
 export const WHEEL_MAT = new THREE.MeshStandardMaterial({
-  vertexColors: true, color: 0xffffff, roughness: 0.72, metalness: 0.28
+  vertexColors: true, color: 0xffffff, roughness: 0.66, metalness: 0.35
 });
 
 // --- shared materials ----------------------------------------------------
@@ -469,19 +587,34 @@ export const WHEEL_MAT = new THREE.MeshStandardMaterial({
 const bodyMaterial = new THREE.MeshStandardMaterial({
   vertexColors: true,
   color: 0xffffff,
-  roughness: 0.32,
-  metalness: 0.3,
-  envMapIntensity: 0.9
+  roughness: 0.3,
+  metalness: 0.34,
+  envMapIntensity: 1.0
 });
 
 const playerBodyMaterial = new THREE.MeshPhysicalMaterial({
   vertexColors: true,
   color: 0xffffff,
-  roughness: 0.24,
-  metalness: 0.3,
-  envMapIntensity: 1.15,
-  clearcoat: 0.9,
-  clearcoatRoughness: 0.1
+  roughness: 0.22,
+  metalness: 0.32,
+  envMapIntensity: 1.25,
+  clearcoat: 0.95,
+  clearcoatRoughness: 0.08
+});
+
+// Real glass: tinted, near-mirror at grazing angles, and see-through enough to
+// show the interior behind it.
+const glassMaterial = new THREE.MeshPhysicalMaterial({
+  color: 0x121a22,
+  metalness: 0.2,
+  roughness: 0.04,
+  transparent: true,
+  opacity: 0.62,
+  envMapIntensity: 2.6,
+  clearcoat: 1,
+  clearcoatRoughness: 0.04,
+  side: THREE.DoubleSide,
+  depthWrite: false
 });
 
 // Lamp glow: additive, drawn after the solid lenses. The polygon offset keeps
@@ -503,21 +636,31 @@ function glowMaterial() {
 
 const geomCache = new Map();
 
-function buildCarGeom(profile, typeId, paint, accent, detail) {
+/**
+ * Body shell plus trim, as two geometries: the painted car and the glazing.
+ * `glassDetail` is false for the cars only ever seen at a distance (traffic and
+ * parked cars), which keep the glass baked into the painted mesh so the street
+ * does not pay for a translucent draw call per car.
+ */
+function buildCarGeom(profile, typeId, paint, accent, detail, glassDetail) {
   const pos = [];
   const col = [];
   const idx = [];
+  pushBodyHull(pos, col, idx, profile.body, paint, profile);
 
-  pushBodyHull(pos, col, idx, profile.body, paint);
-  pushCabinHull(pos, col, idx, profile.cabin, paint, detail ? GLASS : lin('#12181e'));
+  const body = new THREE.BufferGeometry();
+  body.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  body.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  body.setIndex(idx);
+  body.computeVertexNormals();
 
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  g.setIndex(idx);
-  g.computeVertexNormals();
+  const cabin = buildCabin(profile, paint);
+  const cabinPaint = cabin.paint.build();
+  const cabinGlass = cabin.glass.build();
+  // without separate glazing the panes are simply part of the painted shell;
+  // they already carry the dark glass colour
+  const shell = glassDetail ? cabinPaint : mergeNonIndexed(cabinPaint, cabinGlass);
 
-  // detail parts in a second builder, then merged
   const d = new GeomBuilder();
   const l = profile.l;
   const w = profile.w;
@@ -526,7 +669,7 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
   const nose = endPanel(profile, true);
 
   // rocker / sill, kept inside the body outline
-  d.box(0, 0.34, 0, w * 0.9, 0.1, l * 0.6, DARKTRIM);
+  d.box(0, 0.3, 0, w * 0.88, 0.08, l * 0.42, DARKTRIM);
   // slim bumper lips along the bottom edge of each end panel
   d.box(0, rear.yb + 0.022, rear.z - 0.03, rear.hw * 1.94, 0.055, 0.13, DARKTRIM);
   d.box(0, nose.yb + 0.022, nose.z + 0.03, nose.hw * 1.94, 0.055, 0.13, DARKTRIM);
@@ -538,7 +681,8 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
   for (let i = 0; i < 3; i++) {
     d.box(0, grilleY - grilleH * 0.28 + i * grilleH * 0.28, nose.z + 0.044, nose.hw * 0.72, 0.016, 0.02, CHROME);
   }
-  // number plate on the nose
+  // number plate, in a recess, on the nose
+  d.box(0, nose.yb + noseH * 0.22, nose.z + 0.012, 0.5, 0.15, 0.02, LAMP_BEZEL);
   d.box(0, nose.yb + noseH * 0.22, nose.z + 0.024, 0.44, 0.12, 0.03, lin('#e9e3c2'));
 
   // mirrors, mounted where the A-pillar meets the door
@@ -548,8 +692,9 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
   const mHw = bodySample(profile, mz).hw;
   const mY = mSec[2] + (mSec[3] - mSec[2]) * 0.5;
   for (const sx of [1, -1]) {
-    d.box(sx * (mHw + 0.04), mY, mz, 0.11, 0.045, 0.055, DARKTRIM);
-    d.box(sx * (mHw + 0.13), mY + 0.03, mz, 0.09, 0.1, 0.17, paint);
+    d.box(sx * (mHw + 0.02), mY, mz, 0.09, 0.05, 0.06, DARKTRIM);
+    d.box(sx * (mHw + 0.085), mY + 0.035, mz, 0.085, 0.1, 0.16, paint);
+    d.box(sx * (mHw + 0.13), mY + 0.035, mz - 0.02, 0.012, 0.08, 0.12, CHROME);
   }
 
   // door seams and handles, kept inside the flat part of the flank
@@ -560,8 +705,8 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
     return { x: s.hw, y0: s.yb + r * 0.85, y1: s.yt - r };
   };
   const doorZ = [
-    profile.cabin[1][0] + 0.1,
-    profile.cabin[Math.max(2, profile.cabin.length - 2)][0] - 0.15
+    cab[1][0] + 0.1,
+    cab[Math.max(2, cab.length - 2)][0] - 0.15
   ];
   for (const sx of [1, -1]) {
     for (const dz of doorZ) {
@@ -571,25 +716,71 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
       d.box(sx * (bd.x + 0.003), midY, dz, 0.012, seamH, 0.022, DARKTRIM);
       d.box(sx * (bd.x + 0.016), midY - seamH * 0.2, dz + 0.25, 0.045, 0.045, 0.16, CHROME);
     }
+    // side repeater on the front wing, and a fuel filler behind the rear door
+    const rep = bodySample(profile, l * 0.32);
+    d.box(sx * (rep.hw + 0.004), rep.yt - 0.12, l * 0.32, 0.012, 0.05, 0.09, LENS_AMBER);
+    const fuel = bodySample(profile, -l * 0.3);
+    d.box(sx * (fuel.hw + 0.004), fuel.yt - 0.16, -l * 0.3, 0.012, 0.13, 0.13, DARKTRIM);
   }
 
-  // pillars: A, B and C over the glass ribbon
-  const pillarAt = (s, width) => {
-    const yb = s[2] + 0.02;
-    const yt = s[3] - 0.04;
-    for (const sx of [1, -1]) {
-      d.box(sx * (s[1] - 0.005), (yb + yt) * 0.5, s[0], 0.07, yt - yb, width, paint);
-    }
-  };
-  pillarAt(cab[1], 0.1);
-  if (cab.length > 4) pillarAt(cab[Math.floor(cab.length / 2)], 0.09);
-  pillarAt(cab[cab.length - 2], 0.11);
+  // chrome belt trim along the bottom of the side glass
+  const s1 = cab[1];
+  const sN = cab[cab.length - 2];
+  for (const sx of [1, -1]) {
+    const zA = s1[0];
+    const zB = sN[0];
+    d.box(sx * (s1[1] * 0.995 + 0.004), s1[2] + 0.02, (zA + zB) * 0.5, 0.012, 0.022, Math.abs(zB - zA), DARKTRIM);
+  }
 
-  // wheel arches: dark inner arch behind each wheel, tucked under the flank
+  // wipers, parked across the cowl
+  const wiperZ = Math.min(l * 0.5 - 0.1, cab[0][0] + 0.5);
+  for (const sx of [1, -1]) {
+    d.box(sx * 0.34, bodySample(profile, wiperZ).yt + 0.015, wiperZ, 0.52, 0.018, 0.03, DARKTRIM, { ry: sx * 0.08 });
+  }
+
+  // shark-fin aerial on the roof, behind the windscreen
+  d.box(0, cabinTop + 0.025, cab[1][0] - 0.25, 0.07, 0.06, 0.2, paint);
+
+  // exhaust tip, low on the right of the rear panel
+  const exY = rear.yb + 0.1;
+  d.box(w * 0.32, exY, rear.z - 0.06, 0.1, 0.08, 0.14, CHROME);
+  d.box(w * 0.32, exY, rear.z - 0.05, 0.06, 0.05, 0.1, LAMP_BEZEL);
+
+  // wheel arches: a dark liner inside each opening, so you look into shadow
+  // rather than through to the far side of the car
   for (const sz of [profile.wb * 0.5, -profile.wb * 0.5]) {
+    const s = bodySample(profile, sz);
     for (const sx of [1, -1]) {
-      d.box(sx * (w * 0.5 - 0.075), profile.wheelR + 0.02, sz, 0.07, profile.wheelR * 1.5, profile.wheelR * 2.6, DARKTRIM);
+      d.box(sx * (s.hw - 0.045), profile.wheelR + 0.06, sz, 0.05, profile.wheelR * 1.35, profile.wheelR * 2.2, DARKTRIM);
     }
+  }
+
+  // A shoulder crease along the flank and a lip over each wheel opening. The
+  // hull is smooth, so without these the side is one flat panel from sill to
+  // roof line and reads as plastic rather than pressed steel.
+  const highlight = paint.map((v) => Math.min(1, v * 1.4));
+  d.box(0, (rear.yb + rear.yt) * 0.5 + 0.015, 0, w * 0.985, 0.03, l * 0.66, highlight);
+  const archSpan = profile.wheelR * 2.15;
+  for (const sz of [profile.wb * 0.5, -profile.wb * 0.5]) {
+    const s = bodySample(profile, sz);
+    for (const sx of [1, -1]) {
+      // the lip sits just proud of the flank, over the top of the tyre
+      d.box(sx * (s.hw + 0.006), profile.wheelR * 1.78, sz, 0.045, 0.065, archSpan, paint);
+    }
+  }
+
+  // panel vans have a flat tailgate: give it the seams and hardware a real one
+  // has, or it reads as a white box from behind
+  if (typeId === 'van' || typeId === 'truck') {
+    const rz = rear.z;
+    const rh = rear.yt - rear.yb;
+    d.box(0, rear.yb + rh * 0.62, rz - 0.015, 0.022, rh * 0.72, 0.02, DARKTRIM);
+    d.box(0, rear.yb + rh * 0.4, rz - 0.03, 0.34, 0.05, 0.045, DARKTRIM);
+    for (const sx of [1, -1]) {
+      d.box(sx * rear.hw * 0.8, rear.yt - rh * 0.09, rz - 0.015, 0.07, 0.12, 0.045, DARKTRIM);
+    }
+    // a step under the bumper
+    d.box(0, rear.yb - 0.05, rz - 0.07, rear.hw * 1.45, 0.09, 0.2, DARKTRIM);
   }
 
   // head and tail lamps, on every car
@@ -597,6 +788,27 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
     addLampClusters(d, profile, false);
     addLampClusters(d, profile, true);
     addRearTrim(d, profile);
+  }
+
+  // a dark cabin interior, so the glass shows a car and not a hollow shell
+  if (glassDetail) {
+    const c0 = cab[0];
+    const cN = cab[cab.length - 1];
+    const zMid = (c0[0] + cN[0]) * 0.5;
+    const len = Math.abs(cN[0] - c0[0]) * 0.82;
+    const hwIn = Math.max(...cab.map((s) => s[1])) * 0.8;
+    const yb = Math.min(...cab.map((s) => s[2])) + 0.06;
+    const yt = cabinTop - 0.16;
+    const ih = Math.max(0.2, yt - yb);
+    // the tub, then everything inside it scaled to that height: seats and
+    // headrests sized in absolute metres used to stand proud of the roof
+    d.box(0, yb + ih * 0.5, zMid, hwIn * 2, ih, len, SEAT);
+    d.box(0, yb + ih * 0.3, c0[0] + len * 0.42, hwIn * 1.6, ih * 0.24, 0.24, DARKTRIM);
+    for (const sx of [1, -1]) {
+      d.box(sx * hwIn * 0.4, yb + ih * 0.42, zMid - 0.06, 0.4, ih * 0.5, 0.14, SEAT);
+      d.box(sx * hwIn * 0.4, yb + ih * 0.78, zMid - 0.06, 0.22, ih * 0.16, 0.12, SEAT);
+    }
+    d.box(-0.34, yb + ih * 0.5, c0[0] + len * 0.3, 0.26, ih * 0.12, 0.26, DARKTRIM);
   }
 
   // roof signs, light bars and stripes
@@ -616,12 +828,16 @@ function buildCarGeom(profile, typeId, paint, accent, detail) {
     d.box(0, 0.88, -l * 0.5 + 0.4, w * 0.6, 0.05, 0.28, DARKTRIM);
   }
 
-  const g2 = d.build();
+  const trim = d.build();
+  const paintGeom = mergeNonIndexed(mergeNonIndexed(body, shell), trim);
+  paintGeom.computeBoundingSphere();
 
-  // merge hull + detail
-  const merged = mergeNonIndexed(g, g2);
-  merged.computeBoundingSphere();
-  return merged;
+  if (!glassDetail) {
+    cabinGlass.dispose();
+    return { paint: paintGeom, glass: null };
+  }
+  cabinGlass.computeBoundingSphere();
+  return { paint: paintGeom, glass: cabinGlass };
 }
 
 function accentHex(accent) {
@@ -634,27 +850,30 @@ function accentHex(accent) {
 function mergeNonIndexed(a, b) {
   const ga = a.index ? a.toNonIndexed() : a;
   const gb = b.index ? b.toNonIndexed() : b;
-  const n = ga.attributes.position.count + gb.attributes.position.count;
   const pa = ga.attributes.position.array;
   const pb = gb.attributes.position.array;
   const na = ga.attributes.normal.array;
   const nb = gb.attributes.normal.array;
-  const ca = ga.attributes.color.array;
-  const cb = gb.attributes.color.array;
   const pos = new Float32Array(pa.length + pb.length);
   const nor = new Float32Array(na.length + nb.length);
-  const col = new Float32Array(ca.length + cb.length);
   pos.set(pa, 0);
   pos.set(pb, pa.length);
   nor.set(na, 0);
   nor.set(nb, na.length);
-  col.set(ca, 0);
-  col.set(cb, ca.length);
   const out = new THREE.BufferGeometry();
   out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-  out.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  void n;
+  // both sources are vertex-coloured; a missing colour array would leave an
+  // attribute of the wrong length, so it is filled in when it has to be
+  const ca = ga.attributes.color ? ga.attributes.color.array : null;
+  const cb = gb.attributes.color ? gb.attributes.color.array : null;
+  if (ca || cb) {
+    const count = pos.length / 3;
+    const colr = new Float32Array(count * 3).fill(1);
+    if (ca) colr.set(ca, 0);
+    if (cb) colr.set(cb, (pa.length / 3) * 3);
+    out.setAttribute('color', new THREE.BufferAttribute(colr, 3));
+  }
   if (ga !== a) ga.dispose();
   if (gb !== b) gb.dispose();
   return out;
@@ -674,16 +893,27 @@ export function makeCarModel(typeId, type, colorHex, opts = {}) {
   const paint = lin(colorHex || type.color);
   const accent = lin(type.accent || '#1d2229');
   const detail = opts.detail !== 'simple';
+  const glassDetail = opts.glass !== false;
 
-  const key = profile.type + '|' + (colorHex || type.color) + '|' + typeId + '|' + (detail ? 1 : 0);
-  const geometry = mergedCached(key, () => buildCarGeom(profile, typeId, paint, accent, detail));
+  const key =
+    profile.type + '|' + (colorHex || type.color) + '|' + typeId + '|' +
+    (detail ? 1 : 0) + '|' + (glassDetail ? 1 : 0);
+  const geoms = mergedCached(key, () => buildCarGeom(profile, typeId, paint, accent, detail, glassDetail));
 
   const group = new THREE.Group();
   const bodyPivot = new THREE.Group();
   group.add(bodyPivot);
 
-  const bodyMesh = new THREE.Mesh(geometry, opts.isPlayer ? playerBodyMaterial : bodyMaterial);
+  const bodyMesh = new THREE.Mesh(geoms.paint, opts.isPlayer ? playerBodyMaterial : bodyMaterial);
   bodyPivot.add(bodyMesh);
+
+  // real glazing, drawn after the paint, with the interior behind it
+  let glassMesh = null;
+  if (geoms.glass) {
+    glassMesh = new THREE.Mesh(geoms.glass, glassMaterial);
+    glassMesh.renderOrder = 2;
+    bodyPivot.add(glassMesh);
+  }
 
   // Lamp glow: one thin additive layer over the rear clusters and the high
   // level brake light, one over the headlamps. Cars that are parked up and
@@ -707,8 +937,8 @@ export function makeCarModel(typeId, type, colorHex, opts = {}) {
   }
 
   const wheels = [];
-  const wheelGeom = mergedCached('wheel|' + profile.wheelR, () => wheelGeometry(profile.wheelR, profile.wheelR * 0.65));
-  const halfTrack = profile.w * 0.5 - 0.085;
+  const wheelGeom = mergedCached('wheel|' + profile.wheelR, () => wheelGeometry(profile.wheelR, profile.wheelR * 0.62));
+  const halfTrack = profile.w * 0.5 - 0.055;
   const axleF = profile.wb * 0.5;
   const axleR = -profile.wb * 0.5;
 
@@ -723,7 +953,7 @@ export function makeCarModel(typeId, type, colorHex, opts = {}) {
   } else {
     const wb2 = new GeomBuilder();
     for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
-      wb2.cylinder(halfTrack * sx, profile.wheelR, sz > 0 ? axleF : axleR, profile.wheelR, profile.wheelR * 0.65, 12,
+      wb2.cylinder(halfTrack * sx, profile.wheelR, sz > 0 ? axleF : axleR, profile.wheelR, profile.wheelR * 0.62, 12,
         TYRE);
     }
     const wm = new THREE.Mesh(wb2.build(), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }));
@@ -738,15 +968,25 @@ export function makeCarModel(typeId, type, colorHex, opts = {}) {
     new THREE.MeshBasicMaterial({ map: TEX.blob(), transparent: true, opacity: 0.62, depthWrite: false })
   );
   shadow.rotation.x = -Math.PI / 2;
-  shadow.position.y = 0.145;
+  shadow.position.y = 0.11;
   shadow.renderOrder = 2;
   if (opts.noShadow) shadow.visible = false;
   group.add(shadow);
 
+  const core = new THREE.Mesh(
+    new THREE.PlaneGeometry(profile.w * 0.95, profile.l * 0.8),
+    new THREE.MeshBasicMaterial({ map: TEX.blob(), transparent: true, opacity: 0.75, depthWrite: false })
+  );
+  core.rotation.x = -Math.PI / 2;
+  core.position.y = 0.125;
+  core.renderOrder = 3;
+  core.visible = shadow.visible;
+  group.add(core);
+
   group.userData.radius = Math.max(profile.l, profile.w) * 0.42;
   group.userData.dims = profile;
 
-  return { group, bodyPivot, bodyMesh, wheels, profile, shadow, lamps };
+  return { group, bodyPivot, bodyMesh, glassMesh, wheels, profile, shadow, lamps };
 }
 
 export { PROFILES };
