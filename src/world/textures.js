@@ -45,16 +45,18 @@ function noise(ctx, w, h, amount, size = 1, alpha = 1) {
 export const TEX = {
   asphalt() {
     return canvasTexture('asphalt', 256, 256, (ctx, w, h) => {
-      ctx.fillStyle = '#2b2d31';
+      // Mid grey rather than near-black: a black road swallows the contact
+      // shadows under the cars and flattens every marking painted on it.
+      ctx.fillStyle = '#474a4f';
       ctx.fillRect(0, 0, w, h);
       for (let i = 0; i < 900; i++) {
-        const g = 40 + Math.random() * 60;
+        const g = 58 + Math.random() * 70;
         ctx.fillStyle = `rgba(${g},${g},${g + 4},${0.25 + Math.random() * 0.4})`;
         const s = 1 + Math.random() * 2.4;
         ctx.fillRect(Math.random() * w, Math.random() * h, s, s);
       }
       for (let i = 0; i < 8; i++) {
-        ctx.strokeStyle = 'rgba(20,20,22,0.5)';
+        ctx.strokeStyle = 'rgba(36,38,42,0.55)';
         ctx.lineWidth = 1 + Math.random() * 2;
         ctx.beginPath();
         let x = Math.random() * w;
