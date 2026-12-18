@@ -152,7 +152,7 @@ async function boot() {
     setProgress(0.94, 'Verkeer en mensen…');
   await tick();
   nav = new Navigator(network);
-  traffic = new TrafficSystem(scene, network, collision, 26);
+  traffic = new TrafficSystem(scene, network, collision, 38);
   parked = spawnParkedCars(scene, network, collision, 150);
   crowd = new Crowd(scene, network, 56);
   police = new PoliceSystem(scene, network, collision, nav);
@@ -281,6 +281,9 @@ function startSession(mode) {
   playerVehicle.setHeadlights(sky.state.night > 0.45, 1);
 
   traffic.clearAround(sx, sz, 60);
+  // put real traffic on the streets around the player, not one car and a lot
+  // of empty kerb
+  traffic.populate(sx, sz, 16, heading);
   police.clearAround(sx, sz, 90);
   emergency.clearAround(sx, sz, 110);
 
@@ -654,7 +657,7 @@ function step(dt) {
   const rpm = clamp(Math.abs(playerVehicle.vLong) / playerVehicle.spec.maxSpeed, 0, 1);
   audio.setEngine(rpm, inputLoad, clamp(playerVehicle.speed / 40, 0, 1));
 
-  traffic.maintain(playerVehicle.x, playerVehicle.z);
+  traffic.maintain(playerVehicle.x, playerVehicle.z, playerVehicle.heading);
   crowd.relocateFar(playerVehicle.x, playerVehicle.z);
 
   updateCamera(dt);
@@ -759,6 +762,9 @@ function resolveVehicleCollisions() {
   for (const c of parked) collisionList.push(c);
 
   const p = playerVehicle;
+  // A stationary player takes no push from other traffic: before this, a busy
+  // street could shove the parked taxi down the road while the speedo read 0.
+  const parkedPlayer = p.speed < 0.6;
   for (const o of collisionList) {
     if (o === p) continue;
     const dx = p.x - o.x;
@@ -772,10 +778,19 @@ function resolveVehicleCollisions() {
     const nz = dz / d;
     const pen = rr - d;
     if (pen < 0.08) continue;
-    p.x += nx * pen * 0.62;
-    p.z += nz * pen * 0.62;
-    o.x -= nx * pen * 0.38;
-    o.z -= nz * pen * 0.38;
+    if (parkedPlayer) {
+      // the other car takes the whole separation: a taxi standing still must
+      // not be shoved along the road by traffic nudging it
+      o.x -= nx * pen;
+      o.z -= nz * pen;
+      o.vx -= nx * pen * 2;
+      o.vz -= nz * pen * 2;
+    } else {
+      p.x += nx * pen * 0.62;
+      p.z += nz * pen * 0.62;
+      o.x -= nx * pen * 0.38;
+      o.z -= nz * pen * 0.38;
+    }
 
     const rel = (p.vx - o.vx) * nx + (p.vz - o.vz) * nz;
     if (rel < 0) {

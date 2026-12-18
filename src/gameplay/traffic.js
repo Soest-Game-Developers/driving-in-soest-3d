@@ -1,12 +1,32 @@
-// AI traffic. Every car is a real Vehicle, so it collides with the player,
-// follows the lane graph and queues behind the car in front.
+// AI traffic.
+//
+// Every car is a real Vehicle, so it collides with the player and with other
+// cars. On top of the lane graph this adds the three things that make traffic
+// read as traffic rather than as moving boxes:
+//
+//  - car following with a time headway, so cars keep a sensible gap instead of
+//    snapping to a stop;
+//  - right of way at junctions: of two cars whose paths cross, the one nearer
+//    the crossing goes first and the other waits before it;
+//  - density around the player: cars far away are recycled onto streets near
+//    the player, so the town never looks abandoned.
 
 import { Vehicle } from '../vehicles/vehicle.js';
 import { TRAFFIC_COLORS } from '../world/data.js';
 import { clamp, pick, rand } from '../core/util.js';
+import { projectOnEdge } from '../world/network.js';
 
 const TYPE_IDS = ['compact', 'estate', 'compact', 'estate', 'van', 'sport', 'classic', 'compact', 'estate'];
+
 const laneOffset = (width) => Math.max(1.25, (width * 0.5 - 2.6) * 0.55);
+
+/** The speed a street is driven at, in metres per second. */
+function limitFor(edge) {
+  if (edge.width > 15) return 22; // the A28
+  if (edge.width >= 9.5) return 15;
+  if (edge.width >= 8) return 12.5;
+  return 10;
+}
 
 /**
  * Where a car in this lane actually sits. Dutch traffic keeps right, so the
@@ -17,7 +37,7 @@ const laneOffset = (width) => Math.max(1.25, (width * 0.5 - 2.6) * 0.55);
  *
  * `extra` shifts the car further right, for pulling round something parked.
  */
-function laneSpot(edge, s, dir, extra = 0, out = {}) {
+export function laneSpot(edge, s, dir, extra = 0, out = {}) {
   const off = laneOffset(edge.width) + extra;
   const fx = edge.dx * dir;
   const fz = edge.dz * dir;
@@ -29,13 +49,17 @@ function laneSpot(edge, s, dir, extra = 0, out = {}) {
 }
 
 export class TrafficSystem {
-  constructor(scene, network, collision, count = 22) {
+  constructor(scene, network, collision, count = 38) {
     this.scene = scene;
     this.network = network;
     this.collision = collision;
     this.cars = [];
     this.night = 0;
+    this.nextId = 1;
+    this.targetNear = 18;
     this.edges = network.edges.filter((e) => e.len > 28);
+    /** node id -> cars approaching it this frame */
+    this.approaches = new Map();
     for (let i = 0; i < count; i++) this.spawn();
   }
 
@@ -44,20 +68,23 @@ export class TrafficSystem {
     this.night = night || 0;
   }
 
+  /** Is this point clear of every car we already have? */
+  spotFree(x, z, gapSq = 200) {
+    for (const c of this.cars) {
+      const dx = c.vehicle.x - x;
+      const dz = c.vehicle.z - z;
+      if (dx * dx + dz * dz < gapSq) return false;
+    }
+    return true;
+  }
+
   freeSpot() {
     for (let tries = 0; tries < 30; tries++) {
       const edge = pick(this.edges);
       if (!edge) return null;
       const s = rand(6, Math.max(7, edge.len - 6));
-      const x = edge.ax + edge.dx * s;
-      const z = edge.az + edge.dz * s;
-      let blocked = false;
-      for (const c of this.cars) {
-        const dx = c.vehicle.x - x;
-        const dz = c.vehicle.z - z;
-        if (dx * dx + dz * dz < 160) { blocked = true; break; }
-      }
-      if (blocked) continue;
+      const p = laneSpot(edge, s, 1);
+      if (!this.spotFree(p.x, p.z)) continue;
       return { edge, s };
     }
     return null;
@@ -77,10 +104,10 @@ export class TrafficSystem {
       heading: place.heading,
       liveWheels: false
     });
-    vehicle.speedLimit = edge.width > 15 ? rand(18, 25) : rand(9, 15);
     this.scene.add(vehicle.group);
 
     const car = {
+      id: this.nextId++,
       vehicle,
       edge,
       s,
@@ -88,9 +115,14 @@ export class TrafficSystem {
       side: 0,
       blocked: 0,
       stuck: 0,
+      yieldTimer: 0,
+      yieldTo: null,
       next: null,
-      cruise: vehicle.speedLimit * rand(0.85, 1.05)
+      speedLimit: limitFor(edge),
+      // a bit of personality: some drivers are brisker than others
+      temper: rand(0.88, 1.06)
     };
+    vehicle.speedLimit = car.speedLimit;
     this.chooseNext(car);
     this.cars.push(car);
     return car;
@@ -113,14 +145,98 @@ export class TrafficSystem {
       return;
     }
     options.sort((a, b) => b.dot - a.dot);
-    car.next = options[0].dot > 0.72 && Math.random() < 0.62 ? options[0] : pick(options);
+    // mostly carry straight on, sometimes take any other turning
+    car.next = options[0].dot > 0.72 && Math.random() < 0.66 ? options[0] : pick(options);
+  }
+
+  /** The direction a car will be travelling once it leaves the junction. */
+  exitHeading(car) {
+    const n = car.next || { edge: car.edge, dir: car.dir };
+    return { x: n.edge.dx * n.dir, z: n.edge.dz * n.dir };
+  }
+
+  /**
+   * Would these two cars' paths cross at the junction? Same-direction traffic
+   * (one following the other through) never conflicts, and neither do cars
+   * leaving on exactly opposite headings — they pass on their own sides.
+   */
+  crosses(a, b) {
+    const ea = this.exitHeading(a);
+    const eb = this.exitHeading(b);
+    const dot = ea.x * eb.x + ea.z * eb.z;
+    return dot > -0.85 && dot < 0.75;
+  }
+
+  /** Is another car heading towards this one, within `range` metres ahead? */
+  oncomingNear(car, range) {
+    const v = car.vehicle;
+    for (const other of this.cars) {
+      if (other === car) continue;
+      const ov = other.vehicle;
+      const dx = ov.x - v.x;
+      const dz = ov.z - v.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > range * range || d2 < 1e-4) continue;
+      const d = Math.sqrt(d2);
+      const ahead = (dx * v.forwardX + dz * v.forwardZ) / d;
+      const facing = ov.forwardX * v.forwardX + ov.forwardZ * v.forwardZ;
+      if (ahead > 0.2 && facing < -0.4) return true;
+    }
+    return false;
+  }
+
+  /** Distance left before a car reaches the junction at the end of its edge. */
+  distanceToNode(car) {
+    return car.dir > 0 ? car.edge.len - car.s : car.s;
+  }
+
+  /**
+   * Work out who has to give way this frame. The car nearest the junction keeps
+   * going; crossing traffic behind it waits before the crossing. Ties are
+   * broken by id so two cars can never wait for each other forever.
+   */
+  assignRightOfWay() {
+    this.approaches.clear();
+    for (const car of this.cars) {
+      car.yieldTo = null;
+      const d = this.distanceToNode(car);
+      if (d > 26) continue;
+      const node = this.network.nodes[car.dir > 0 ? car.edge.b : car.edge.a];
+      if (!node) continue;
+      let list = this.approaches.get(node.id);
+      if (!list) {
+        list = [];
+        this.approaches.set(node.id, list);
+      }
+      list.push(car);
+    }
+
+    for (const list of this.approaches.values()) {
+      if (list.length < 2) continue;
+      for (const car of list) {
+        const a = this.distanceToNode(car);
+        for (const other of list) {
+          if (other === car) continue;
+          if (!this.crosses(car, other)) continue;
+          const b = this.distanceToNode(other);
+          const otherFirst = b < a - 0.4 || (Math.abs(b - a) <= 0.4 && other.id < car.id);
+          if (otherFirst) {
+            car.yieldTo = other;
+            break;
+          }
+        }
+      }
+    }
   }
 
   update(dt, playerVehicle) {
+    this.assignRightOfWay();
+
     for (const car of this.cars) {
       const v = car.vehicle;
       const edge = car.edge;
 
+      // --- look ahead for the car in front ------------------------------
       let gap = 999;
       for (const other of this.cars) {
         if (other === car) continue;
@@ -128,61 +244,83 @@ export class TrafficSystem {
         const dx = ov.x - v.x;
         const dz = ov.z - v.z;
         const d2 = dx * dx + dz * dz;
-        if (d2 > 1000) continue;
+        if (d2 > 1200) continue;
         const d = Math.sqrt(d2);
         const dot = (dx * v.forwardX + dz * v.forwardZ) / (d || 1);
-        if (dot > 0.7 && d < gap) gap = d;
+        if (dot > 0.72 && d < gap) gap = d;
       }
       if (playerVehicle) {
         const dx = playerVehicle.x - v.x;
         const dz = playerVehicle.z - v.z;
         const d2 = dx * dx + dz * dz;
-        if (d2 < 1000) {
+        if (d2 < 1200) {
           const d = Math.sqrt(d2);
           const dot = (dx * v.forwardX + dz * v.forwardZ) / (d || 1);
-          if (dot > 0.7 && d < gap) gap = d;
+          // leave a little extra room behind the player
+          if (dot > 0.72 && d * 0.9 < gap) gap = d * 0.9;
         }
       }
-      const limitFactor = gap < 20 ? clamp((gap - 6) / 14, 0, 1) : 1;
 
       // A car sitting in the lane — usually the player — is driven around after
       // a moment, instead of queueing behind it until the stuck timer teleports
       // the traffic away.
-      if (gap < 16 && Math.abs(v.vLong) < 1.3) car.blocked = (car.blocked || 0) + dt;
-      else car.blocked = Math.max(0, (car.blocked || 0) - dt * 3);
-      if (car.blocked > 2.2 && !car.side) car.side = Math.random() < 0.5 ? 1 : -1;
+      if (gap < 16 && Math.abs(v.vLong) < 1.3) car.blocked += dt;
+      else car.blocked = Math.max(0, car.blocked - dt * 3);
+      if (car.blocked > 1.1 && !car.side) {
+        // only pull round if nothing is coming the other way, otherwise wait
+        if (!this.oncomingNear(car, 38)) car.side = Math.random() < 0.55 ? 1 : -1;
+        else car.blocked = 1.2;
+      }
       if (!car.blocked) car.side = 0;
 
+      // --- steering: chase a point down the lane -------------------------
       const look = 8 + Math.abs(v.vLong) * 0.6;
       const lookS = clamp(car.s + car.dir * look, 0, edge.len);
-      // the point in this lane to steer at; `side` pulls further right to
-      // overtake whatever is blocking the lane
-      const target = laneSpot(edge, lookS, car.dir, (car.side || 0) * 2.6);
-      const tx = target.x;
-      const tz = target.z;
-
-      let err = Math.atan2(tx - v.x, tz - v.z) - v.heading;
+      const aim = laneSpot(edge, lookS, car.dir, car.side * 1.9);
+      let err = Math.atan2(aim.x - v.x, aim.z - v.z) - v.heading;
       while (err > Math.PI) err -= Math.PI * 2;
       while (err < -Math.PI) err += Math.PI * 2;
       const steer = clamp(err * 2.6, -1, 1);
 
-      // ease off towards a junction so cars do not corner at cruising speed
-      let corner = 1;
-      const toEnd = Math.max(0, edge.len - car.s);
-      if (car.next && car.next.edge && toEnd < 30) {
+      // --- speed: street limit, the corner ahead, the car ahead ----------
+      let target = car.speedLimit * car.temper;
+
+      const toEnd = this.distanceToNode(car);
+      if (car.next && car.next.edge && toEnd < 34) {
         const ne = car.next.edge;
-        const dot = (ne.dx * car.next.dir) * (edge.dx * car.dir) +
-          (ne.dz * car.next.dir) * (edge.dz * car.dir);
-        const sharp = 0.42 + 0.58 * clamp((dot + 1) * 0.5, 0, 1);
-        const near = 1 - clamp(toEnd / 30, 0, 1);
-        corner = 1 - (1 - sharp) * near;
+        const dot = ne.dx * car.next.dir * (edge.dx * car.dir) +
+          ne.dz * car.next.dir * (edge.dz * car.dir);
+        const sharp = 0.4 + 0.6 * clamp((dot + 1) * 0.5, 0, 1);
+        const near = 1 - clamp(toEnd / 34, 0, 1);
+        target *= 1 - (1 - sharp) * near;
       }
 
-      const targetSpeed = Math.min(car.cruise, v.speedLimit) * limitFactor * corner;
+      // keep a time headway to whatever is in front
+      if (gap < 45) {
+        const safe = Math.max(0, (gap - 6.5) / 1.2);
+        target = Math.min(target, safe);
+      }
+
+      // give way at the junction: brake to a stop just before the crossing
+      if (car.yieldTo) {
+        car.yieldTimer += dt;
+        const other = car.yieldTo;
+        const stillComing = other && this.distanceToNode(other) < 30 && other.vehicle.speed > 0.4;
+        if (car.yieldTimer > 7 || !stillComing) {
+          car.yieldTo = null;
+          car.yieldTimer = 0;
+        } else {
+          const stopAt = Math.max(0, toEnd - 5);
+          target = Math.min(target, Math.sqrt(Math.max(0, 2 * 3.6 * stopAt)));
+        }
+      } else {
+        car.yieldTimer = 0;
+      }
+
       let throttle = 0;
       let brake = 0;
-      if (v.vLong < targetSpeed - 0.6) throttle = clamp((targetSpeed - v.vLong) * 0.45, 0.18, 1);
-      else if (v.vLong > targetSpeed + 0.8) brake = clamp((v.vLong - targetSpeed) * 0.3, 0.12, 1);
+      if (v.vLong < target - 0.5) throttle = clamp((target - v.vLong) * 0.5, 0.16, 1);
+      else if (v.vLong > target + 0.7) brake = clamp((v.vLong - target) * 0.34, 0.1, 1);
 
       v.update(dt, { throttle, brake, steer, handbrake: false }, this.collision);
       v.setHeadlights(this.night > 0.42, clamp(this.night * 1.4, 0, 1));
@@ -196,10 +334,15 @@ export class TrafficSystem {
 
       if (v.speed < 0.5) {
         car.stuck += dt;
-        // overtaking traffic is crawling on purpose; give it longer before
-        // deciding it is stuck
-        const limit = car.side ? 14 : 7;
-        if (car.stuck > limit) { car.stuck = 0; car.blocked = 0; car.side = 0; this.respawn(car); }
+        // waiting at a junction is not being stuck, so it gets longer
+        const limit = car.side ? 16 : car.yieldTo ? 12 : 8;
+        if (car.stuck > limit) {
+          car.stuck = 0;
+          car.blocked = 0;
+          car.side = 0;
+          car.yieldTo = null;
+          this.respawn(car);
+        }
       } else {
         car.stuck = 0;
       }
@@ -210,10 +353,14 @@ export class TrafficSystem {
     const next = car.next || { edge: car.edge, dir: -car.dir };
     car.edge = next.edge;
     car.dir = next.dir;
-    car.s = next.dir > 0 ? 1.6 : next.edge.len - 1.6;
+    // start just inside the new edge, so the car clears the junction
+    car.s = next.dir > 0 ? 2.2 : next.edge.len - 2.2;
     car.side = 0;
     car.blocked = 0;
-    car.cruise = (next.edge.width > 15 ? 22 : rand(9, 15)) * rand(0.85, 1.05);
+    car.yieldTo = null;
+    car.yieldTimer = 0;
+    car.speedLimit = limitFor(next.edge);
+    car.vehicle.speedLimit = car.speedLimit;
     this.chooseNext(car);
   }
 
@@ -226,14 +373,193 @@ export class TrafficSystem {
     car.stuck = 0;
     car.side = 0;
     car.blocked = 0;
+    car.yieldTo = null;
+    car.yieldTimer = 0;
+    car.speedLimit = limitFor(spot.edge);
+    car.vehicle.speedLimit = car.speedLimit;
     const place = laneSpot(spot.edge, spot.s, car.dir);
     car.vehicle.setPose(place.x, place.z, place.heading);
     this.chooseNext(car);
   }
 
-  maintain(px, pz) {
+  /**
+   * Put a car on the street the player is looking down, a set distance ahead.
+   *
+   * Picking a random street within a ring rarely lands on the player's own
+   * road (it is a thin strip inside a large annulus), which is why the lane
+   * ahead stayed empty however many cars were recycled. This places them on
+   * the road in front of the player by construction.
+   *
+   * `dirMode`: -1 puts oncoming traffic there, 1 traffic going the player's
+   * way, 0 either. Returns false if that street offers no room.
+   */
+  respawnAheadOf(car, px, pz, heading, dirMode = 0, minD = 70, maxD = 150) {
+    const near = this.network.nearestEdge(px, pz);
+    const e = near && near.edge;
+    if (!e || near.dist > 30 || e.len < 40) return false;
+    const proj = projectOnEdge(e, px, pz);
+    const s0 = proj.t * e.len;
+    const along = e.dx * Math.sin(heading) + e.dz * Math.cos(heading);
+    const fwd = along >= 0 ? 1 : -1;
+    const d = rand(minD, maxD);
+    const s = s0 + fwd * d;
+    if (s < 8 || s > e.len - 8) return false;
+    const dir = dirMode === 0 ? (Math.random() < 0.5 ? 1 : -1) : dirMode > 0 ? fwd : -fwd;
+    const place = laneSpot(e, s, dir);
+    if (!this.spotFree(place.x, place.z, 190)) return false;
+    car.edge = e;
+    car.s = s;
+    car.dir = dir;
+    car.stuck = 0;
+    car.side = 0;
+    car.blocked = 0;
+    car.yieldTo = null;
+    car.yieldTimer = 0;
+    car.speedLimit = limitFor(e);
+    car.vehicle.speedLimit = car.speedLimit;
+    car.vehicle.setPose(place.x, place.z, place.heading);
+    this.chooseNext(car);
+    return true;
+  }
+
+  /**
+   * Recycle a car onto a street near the player.
+   *
+   * `face` picks the travel direction: -1 for oncoming traffic, 1 for traffic
+   * going the player's way, 0 for either. A spot inside the player's forward
+   * cone is skipped, so cars do not pop into existence in plain view.
+   */
+  respawnNearby(car, px, pz, minD = 80, maxD = 230, face = 0, heading = null) {
+    const fx = heading == null ? 0 : Math.sin(heading);
+    const fz = heading == null ? 0 : Math.cos(heading);
+    for (let tries = 0; tries < 40; tries++) {
+      const edge = pick(this.edges);
+      if (!edge) return false;
+      if (edge.len < 40) continue;
+      const s = rand(10, Math.max(11, edge.len - 10));
+      let dir = Math.random() < 0.5 ? 1 : -1;
+      if (face !== 0 && heading != null) {
+        // does this edge, driven this way, go the player's way?
+        dir = edge.dx * fx + edge.dz * fz >= 0 ? 1 : -1;
+        if (face < 0) dir = -dir;
+      }
+      const place = laneSpot(edge, s, dir);
+      const d = Math.hypot(place.x - px, place.z - pz);
+      if (d < minD || d > maxD) continue;
+      if (heading != null && d < 120) {
+        // a car must never materialise just in front of the player
+        const ax = (place.x - px) / d;
+        const az = (place.z - pz) / d;
+        if (ax * fx + az * fz > 0.8) continue;
+      }
+      if (!this.spotFree(place.x, place.z, 260)) continue;
+      car.edge = edge;
+      car.s = s;
+      car.dir = dir;
+      car.stuck = 0;
+      car.side = 0;
+      car.blocked = 0;
+      car.yieldTo = null;
+      car.yieldTimer = 0;
+      car.speedLimit = limitFor(edge);
+      car.vehicle.speedLimit = car.speedLimit;
+      car.vehicle.setPose(place.x, place.z, place.heading);
+      this.chooseNext(car);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Keep the streets around the player busy: recycle anything too far away, top
+   * up the number of cars within sight, and make sure there is traffic coming
+   * towards the player as well as going the same way. A street where every car
+   * drives off in the same direction reads as a conveyor belt, not a road.
+   */
+  maintain(px, pz, heading) {
+    const fx = heading == null ? 0 : Math.sin(heading);
+    const fz = heading == null ? 0 : Math.cos(heading);
+    let near = 0;
+    let oncoming = 0;
+    let same = 0;
+    let farthest = null;
+    let farD = 0;
+    let nearestSame = null;
+    let nearestSameD = Infinity;
+
     for (const car of this.cars) {
-      if (Math.hypot(car.vehicle.x - px, car.vehicle.z - pz) > 460) this.respawn(car);
+      const d = Math.hypot(car.vehicle.x - px, car.vehicle.z - pz);
+      if (d < 320) near++;
+      if (d > farD) {
+        farD = d;
+        farthest = car;
+      }
+      if (d < 240 && heading != null) {
+        const towards = car.vehicle.forwardX * fx + car.vehicle.forwardZ * fz;
+        if (towards < -0.5) oncoming++;
+        else if (towards > 0.5) {
+          same++;
+          if (d < nearestSameD) {
+            nearestSameD = d;
+            nearestSame = car;
+          }
+        }
+      }
+      if (d > 340) this.respawnNearby(car, px, pz, 80, 230, 0, heading);
+    }
+
+    if (near < this.targetNear && farthest && farD > 300) {
+      this.respawnNearby(farthest, px, pz, 80, 230, 0, heading);
+    }
+    if (heading == null) return;
+
+    let ahead = 0;
+    for (const car of this.cars) {
+      const dx = car.vehicle.x - px;
+      const dz = car.vehicle.z - pz;
+      const d = Math.hypot(dx, dz);
+      if (d > 230 || d < 1) continue;
+      if ((dx * fx + dz * fz) / d > 0.25) ahead++;
+    }
+
+    // the road the player is looking down should never be bare
+    if (ahead < 3 && farthest && farD > 200) {
+      if (!this.respawnAheadOf(farthest, px, pz, heading, ahead % 2 === 0 ? 1 : -1)) {
+        this.respawnAheadOf(farthest, px, pz, heading, 0, 60, 170);
+      }
+      return;
+    }
+
+    // one of each direction within sight, swapped in from far away
+    if (oncoming < 2 && farthest && farD > 220) {
+      this.respawnNearby(farthest, px, pz, 90, 230, -1, heading);
+    }
+    if (same < 1 && nearestSame) {
+      // the traffic ahead is all coming towards the player: turn one round
+      this.respawnNearby(nearestSame, px, pz, 90, 230, 1, heading);
+    }
+  }
+
+  /**
+   * Fill the streets around a point, for the start of a session: half the cars
+   * coming towards the player and half going their way.
+   */
+  populate(px, pz, want = 16, heading = null) {
+    let near = 0;
+    for (const car of this.cars) {
+      if (Math.hypot(car.vehicle.x - px, car.vehicle.z - pz) < 320) near++;
+    }
+    let face = -1;
+    for (const car of this.cars) {
+      if (near >= want) break;
+      if (Math.hypot(car.vehicle.x - px, car.vehicle.z - pz) < 300) continue;
+      // first put cars on the street ahead, then anywhere nearby
+      let placed = this.respawnAheadOf(car, px, pz, heading, face, 45, 190);
+      if (!placed) placed = this.respawnNearby(car, px, pz, 70, 250, face, heading);
+      if (placed) {
+        near++;
+        face = -face;
+      }
     }
   }
 
@@ -242,7 +568,7 @@ export class TrafficSystem {
     for (const car of this.cars) {
       if (Math.hypot(car.vehicle.x - x, car.vehicle.z - z) < r) {
         for (let tries = 0; tries < 8; tries++) {
-          this.respawn(car);
+          this.respawnNearby(car, x, z, r + 20, 320);
           if (Math.hypot(car.vehicle.x - x, car.vehicle.z - z) > r) break;
         }
       }
@@ -254,7 +580,7 @@ export class TrafficSystem {
   }
 }
 
-/** Cars parked along the kerbs: they add life and they block the road. */
+/** Cars parked along the kerbs: they add life and they mark the parking bays. */
 export function spawnParkedCars(scene, network, collision, count = 150) {
   const out = [];
   const edges = network.edges.filter((e) => e.len > 30 && e.width < 15);

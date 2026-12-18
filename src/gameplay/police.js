@@ -2,6 +2,7 @@
 
 import * as THREE from 'three';
 import { Vehicle } from '../vehicles/vehicle.js';
+import { laneSpot } from './traffic.js';
 import { clamp, rand } from '../core/util.js';
 
 function beaconGroup() {
@@ -46,8 +47,9 @@ export class PoliceSystem {
     const edge = this.net.edges[Math.floor(Math.random() * this.net.edges.length)];
     if (!edge) return null;
     const s = rand(10, Math.max(12, edge.len - 10));
-    let x = edge.ax + edge.dx * s;
-    let z = edge.az + edge.dz * s;
+    const place = laneSpot(edge, s, 1);
+    let x = place.x;
+    let z = place.z;
     if (nearX !== undefined) {
       const target = this.net.nearestEdge(nearX, nearZ).edge;
       if (target) {
@@ -59,8 +61,9 @@ export class PoliceSystem {
       type: 'police',
       x,
       z,
-      heading: Math.atan2(edge.dx, edge.dz),
-      liveWheels: true
+      heading: place.heading,
+      liveWheels: true,
+      glass: true
     });
     const beacon = beaconGroup();
     v.group.add(beacon);
@@ -84,11 +87,8 @@ export class PoliceSystem {
       if (Math.hypot(car.vehicle.x - x, car.vehicle.z - z) < r) {
         const spot = this.net.nearestEdge(x + rand(-200, 200), z + rand(-200, 200)).edge;
         if (spot) {
-          car.vehicle.setPose(
-            spot.ax + spot.dx * spot.len * 0.5,
-            spot.az + spot.dz * spot.len * 0.5,
-            Math.atan2(spot.dx, spot.dz)
-          );
+          const at = laneSpot(spot, spot.len * 0.5, 1);
+          car.vehicle.setPose(at.x, at.z, at.heading);
         }
       }
     }
@@ -206,6 +206,7 @@ export class EmergencyServices {
     const s = rand(10, Math.max(12, edge.len - 10));
     const v = new Vehicle({
       type,
+      glass: true,
       x: edge.ax + edge.dx * s,
       z: edge.az + edge.dz * s,
       heading: Math.atan2(edge.dx, edge.dz),
@@ -233,11 +234,8 @@ export class EmergencyServices {
       if (Math.hypot(car.vehicle.x - x, car.vehicle.z - z) < r) {
         const spot = this.net.nearestEdge(x + rand(-260, 260), z + rand(-260, 260)).edge;
         if (spot) {
-          car.vehicle.setPose(
-            spot.ax + spot.dx * spot.len * 0.5,
-            spot.az + spot.dz * spot.len * 0.5,
-            Math.atan2(spot.dx, spot.dz)
-          );
+          const at = laneSpot(spot, spot.len * 0.5, 1);
+          car.vehicle.setPose(at.x, at.z, at.heading);
           this.pickTarget(car);
         }
       }
