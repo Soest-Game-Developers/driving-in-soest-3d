@@ -68,8 +68,9 @@ export class PoliceSystem {
     const beacon = beaconGroup();
     v.group.add(beacon);
     this.scene.add(v.group);
-    const car = { vehicle: v, beacon, mode: 'patrol', stuck: 0 };
+    const car = { vehicle: v, beacon, mode: 'patrol', stuck: 0, target: null };
     this.cars.push(car);
+    this.pickTarget(car);
     return car;
   }
 
@@ -80,6 +81,16 @@ export class PoliceSystem {
       this.pursuit = true;
       for (const car of this.cars) car.mode = 'chase';
     }
+  }
+
+  /** A lane point to patrol to: a police car belongs in a lane, not on the line. */
+  pickTarget(car) {
+    const edge = this.net.edges[Math.floor(Math.random() * this.net.edges.length)];
+    if (!edge) return;
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    const at = laneSpot(edge, edge.len * 0.5, dir);
+    car.target = { x: at.x, z: at.z, edge, dir };
+    car.timer = rand(14, 26);
   }
 
   clearAround(x, z, r) {
@@ -141,9 +152,14 @@ export class PoliceSystem {
           this.clearWanted();
         }
       } else if (!active) {
-        // patrol: drive around the player's neighbourhood
-        const targetX = player.x + Math.sin(performance.now() * 0.00015 + car.beacon.id) * 120;
-        const targetZ = player.z + Math.cos(performance.now() * 0.00019 + car.beacon.id) * 120;
+        // patrol: cruise to the lane point picked for it, like any other
+        // traffic, and pick a fresh one on arrival
+        car.timer -= dt;
+        const tg = car.target;
+        const toT = tg ? Math.hypot(tg.x - v.x, tg.z - v.z) : 0;
+        if (!tg || car.timer <= 0 || toT < 10) this.pickTarget(car);
+        const targetX = car.target ? car.target.x : player.x;
+        const targetZ = car.target ? car.target.z : player.z;
         const desired = Math.atan2(targetX - v.x, targetZ - v.z);
         let err = desired - v.heading;
         while (err > Math.PI) err -= Math.PI * 2;
@@ -159,11 +175,9 @@ export class PoliceSystem {
         if (dist > 380) {
           const spot = this.net.nearestEdge(player.x + rand(-160, 160), player.z + rand(-160, 160)).edge;
           if (spot) {
-            v.setPose(
-              spot.ax + spot.dx * spot.len * 0.5,
-              spot.az + spot.dz * spot.len * 0.5,
-              Math.atan2(spot.dx, spot.dz)
-            );
+            const at = laneSpot(spot, spot.len * 0.5, 1);
+            v.setPose(at.x, at.z, at.heading);
+            this.pickTarget(car);
           }
         }
       }
@@ -225,7 +239,10 @@ export class EmergencyServices {
   pickTarget(car) {
     const edge = this.net.edges[Math.floor(Math.random() * this.net.edges.length)];
     if (!edge) return;
-    car.target = { x: edge.ax + edge.dx * edge.len * 0.5, z: edge.az + edge.dz * edge.len * 0.5, edge };
+    // a lane point, not the centre line: a patrol car belongs in a lane
+    const dir = Math.random() < 0.5 ? 1 : -1;
+    const at = laneSpot(edge, edge.len * 0.5, dir);
+    car.target = { x: at.x, z: at.z, edge, dir };
     car.timer = rand(14, 26);
   }
 
@@ -260,7 +277,21 @@ export class EmergencyServices {
       while (err > Math.PI) err -= Math.PI * 2;
       while (err < -Math.PI) err += Math.PI * 2;
       const steer = clamp(err * 2.0, -1, 1);
-      const targetSpeed = 17;
+      let targetSpeed = 17;
+      // an ambulance or fire engine does not drive through the cars ahead
+      const ax = v.forwardX;
+      const az = v.forwardZ;
+      for (const o of [player, ...this.cars.filter((c) => c !== car).map((c) => c.vehicle)]) {
+        if (!o) continue;
+        const ddx = o.x - v.x;
+        const ddz = o.z - v.z;
+        const dd = Math.hypot(ddx, ddz);
+        if (dd > 22 || dd < 0.5) continue;
+        if ((ddx * ax + ddz * az) / dd < 0.6) continue;
+        const sideways = Math.abs(ddx * -az + ddz * ax);
+        if (sideways > 1.9) continue;
+        targetSpeed = Math.min(targetSpeed, Math.max(0, (dd - 7.5) * 2.4));
+      }
       let throttle = 0;
       let brake = 0;
       if (v.vLong < targetSpeed) throttle = clamp((targetSpeed - v.vLong) * 0.4, 0.2, 0.95);
