@@ -762,9 +762,11 @@ function resolveVehicleCollisions() {
   for (const c of parked) collisionList.push(c);
 
   const p = playerVehicle;
-  // A stationary player takes no push from other traffic: before this, a busy
-  // street could shove the parked taxi down the road while the speedo read 0.
-  const parkedPlayer = p.speed < 0.6;
+  // The player takes no push from other traffic while not touching the
+  // controls: before this, a busy street could shove the parked taxi down the
+  // road while the speedo read 0. Keyed off the input, not the speed, so a nudge
+  // that does move the car does not then count as "parked" for the next one.
+  const parkedPlayer = inputLoad < 0.05;
   for (const o of collisionList) {
     if (o === p) continue;
     const dx = p.x - o.x;
@@ -795,10 +797,16 @@ function resolveVehicleCollisions() {
     const rel = (p.vx - o.vx) * nx + (p.vz - o.vz) * nz;
     if (rel < 0) {
       const imp = -rel * 1.15;
-      p.vx += nx * imp * 0.6;
-      p.vz += nz * imp * 0.6;
-      o.vx -= nx * imp * 0.4;
-      o.vz -= nz * imp * 0.4;
+      if (parkedPlayer) {
+        // the other car bounces off; the player keeps its pose
+        o.vx -= nx * imp;
+        o.vz -= nz * imp;
+      } else {
+        p.vx += nx * imp * 0.6;
+        p.vz += nz * imp * 0.6;
+        o.vx -= nx * imp * 0.4;
+        o.vz -= nz * imp * 0.4;
+      }
       const sev = Math.min(1, -rel / 12);
       if (sev > p.impact) p.impact = sev;
       p.damage = Math.min(1, p.damage + sev * 0.1);
