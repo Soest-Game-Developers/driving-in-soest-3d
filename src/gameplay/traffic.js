@@ -11,8 +11,10 @@
 //  - density around the player: cars far away are recycled onto streets near
 //    the player, so the town never looks abandoned.
 
+import * as THREE from 'three';
 import { Vehicle } from '../vehicles/vehicle.js';
 import { TRAFFIC_COLORS } from '../world/data.js';
+import { TEX } from '../world/textures.js';
 import { clamp, pick, rand } from '../core/util.js';
 import { projectOnEdge } from '../world/network.js';
 
@@ -237,29 +239,30 @@ export class TrafficSystem {
       const edge = car.edge;
 
       // --- look ahead for the car in front ------------------------------
+      const lane = laneOffset(edge.width);
+      // where we are aiming sideways: our lane, plus the swerve if we are
+      // pulling round something
+      const aimLat = lane + car.side * 2.6;
       let gap = 999;
-      for (const other of this.cars) {
-        if (other === car) continue;
-        const ov = other.vehicle;
-        const dx = ov.x - v.x;
-        const dz = ov.z - v.z;
+      const blocks = (ox, oz) => {
+        const dx = ox - v.x;
+        const dz = oz - v.z;
         const d2 = dx * dx + dz * dz;
-        if (d2 > 1200) continue;
+        if (d2 > 1600) return false;
         const d = Math.sqrt(d2);
         const dot = (dx * v.forwardX + dz * v.forwardZ) / (d || 1);
-        if (dot > 0.72 && d < gap) gap = d;
+        if (dot <= 0.72) return false;
+        // sideways offset of the other car from the lane we are steering for
+        const lateral = dx * -v.forwardZ + dz * v.forwardX;
+        if (Math.abs(lateral - aimLat) > 1.7) return false;
+        if (d < gap) gap = d;
+        return true;
+      };
+      for (const other of this.cars) {
+        if (other === car) continue;
+        blocks(other.vehicle.x, other.vehicle.z);
       }
-      if (playerVehicle) {
-        const dx = playerVehicle.x - v.x;
-        const dz = playerVehicle.z - v.z;
-        const d2 = dx * dx + dz * dz;
-        if (d2 < 1200) {
-          const d = Math.sqrt(d2);
-          const dot = (dx * v.forwardX + dz * v.forwardZ) / (d || 1);
-          // leave a little extra room behind the player
-          if (dot > 0.72 && d * 0.9 < gap) gap = d * 0.9;
-        }
-      }
+      if (playerVehicle) blocks(playerVehicle.x, playerVehicle.z);
 
       // A car sitting in the lane — usually the player — is driven around after
       // a moment, instead of queueing behind it until the stuck timer teleports
@@ -276,7 +279,7 @@ export class TrafficSystem {
       // --- steering: chase a point down the lane -------------------------
       const look = 8 + Math.abs(v.vLong) * 0.6;
       const lookS = clamp(car.s + car.dir * look, 0, edge.len);
-      const aim = laneSpot(edge, lookS, car.dir, car.side * 1.9);
+      const aim = laneSpot(edge, lookS, car.dir, car.side * 2.6);
       let err = Math.atan2(aim.x - v.x, aim.z - v.z) - v.heading;
       while (err > Math.PI) err -= Math.PI * 2;
       while (err < -Math.PI) err += Math.PI * 2;
@@ -295,9 +298,11 @@ export class TrafficSystem {
         target *= 1 - (1 - sharp) * near;
       }
 
-      // keep a time headway to whatever is in front
+      // keep a gap to whatever is in front: a centre-to-centre distance of
+      // about 9.5 m is bumper to bumper for two 4.5 m cars, so stopping
+      // closer than that drove into the back of the car ahead
       if (gap < 45) {
-        const safe = Math.max(0, (gap - 6.5) / 1.2);
+        const safe = Math.max(0, (gap - 9.5) / 1.1);
         target = Math.min(target, safe);
       }
 
@@ -612,6 +617,36 @@ export function spawnParkedCars(scene, network, collision, count = 150) {
     });
     scene.add(v.group);
     out.push(v);
+  }
+
+  // one instanced blob under every parked car: 150 individual shadows would
+  // be 150 draw calls, this is one, and the cars stop looking pasted on
+  if (out.length) {
+    const geo = new THREE.PlaneGeometry(1, 1);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      map: TEX.blob(),
+      transparent: true,
+      opacity: 0.8,
+      depthWrite: false
+    });
+    const mesh = new THREE.InstancedMesh(geo, mat, out.length);
+    mesh.frustumCulled = false;
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const p = new THREE.Vector3();
+    const sc = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
+    for (let i = 0; i < out.length; i++) {
+      const v = out[i];
+      q.setFromAxisAngle(up, v.heading);
+      p.set(v.x, 0.115, v.z);
+      sc.set(v.profile.w * 1.42, 1, v.profile.l * 1.02);
+      m.compose(p, q, sc);
+      mesh.setMatrixAt(i, m);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    scene.add(mesh);
   }
   return out;
 }
